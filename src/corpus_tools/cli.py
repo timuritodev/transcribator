@@ -17,8 +17,42 @@ from .media import MediaError, ensure_ffmpeg
 from .state import Store
 
 
+# Специальные коды возврата для команды run — по ним обёртка ./run.sh loop
+# понимает, продолжать перезапуски или остановиться.
+EXIT_QUEUE_EMPTY = 10   # обрабатывать больше нечего
+EXIT_INTERRUPTED = 130  # пользователь нажал Ctrl+C
+
+
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def _release_memory() -> None:
+    """Отдаёт память, которую ML-модели держат между записями.
+
+    torch (MPS) и mlx кэшируют выделения на GPU и не освобождают их сами, из-за
+    чего за длинный прогон процесс раздувается и уходит в своп.
+    """
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+    try:
+        import mlx.core as mx
+
+        # API менялся между версиями mlx.
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+            mx.metal.clear_cache()
+    except Exception:
+        pass
 
 
 def cmd_doctor(_args) -> int:
@@ -141,10 +175,11 @@ def cmd_run(args) -> int:
     if not queue:
         log("Очередь пуста. Сначала выполните scan, либо всё уже обработано.")
         store.close()
-        return 0
+        return EXIT_QUEUE_EMPTY
 
     log(f"К обработке: {len(queue)} записей\n")
     done = failed = skipped = 0
+    interrupted = False
     for position, row in enumerate(queue, start=1):
         name = row["folder_name"] or Path(row["source_path"]).name
         log(f"[{position}/{len(queue)}] {name}")
@@ -152,6 +187,7 @@ def cmd_run(args) -> int:
             result = pipeline.process(row, store, settings, log)
         except KeyboardInterrupt:
             log("\nПрервано. Прогресс сохранён — повторный запуск продолжит с этого места.")
+            interrupted = True
             break
         except Exception as exc:  # одна битая запись не должна останавливать весь архив
             failed += 1
@@ -164,14 +200,18 @@ def cmd_run(args) -> int:
                 skipped += 1
             elif result == "paused":
                 log("\nОстановлено по запросу. Прогресс сохранён.")
+                interrupted = True
                 break
+        # Освобождаем память моделей между записями, иначе за длинный прогон
+        # процесс раздувается и уходит в своп.
+        _release_memory()
 
     log(f"\nИтог: обработано {done}, пропущено {skipped}, с ошибками {failed}")
     log(f"Транскрипты: {OUT_DIR}")
     if failed:
         log("Повторить упавшие: transcribator retry && transcribator run")
     store.close()
-    return 0
+    return EXIT_INTERRUPTED if interrupted else 0
 
 
 def cmd_status(_args) -> int:
