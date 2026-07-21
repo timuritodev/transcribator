@@ -6,8 +6,12 @@ import argparse
 import sys
 from pathlib import Path
 
+import json
+
+from . import diarize as diarize_mod
 from . import pipeline
-from .config import DATA_DIR, OUT_DIR, STATE_DB, WORK_DIR, load_settings
+from . import speaker_id
+from .config import DATA_DIR, OUT_DIR, STATE_DB, TEACHER_REF_PATH, WORK_DIR, load_settings
 from .discover import scan
 from .media import MediaError, ensure_ffmpeg
 from .state import Store
@@ -80,7 +84,18 @@ def cmd_doctor(_args) -> int:
         )
 
     log(f"  модель: {settings.asr_model}")
-    log(f"  ожидаемое число говорящих: {settings.min_speakers}–{settings.max_speakers}")
+    log(f"  модель диаризации: {settings.diarization_model}")
+    if settings.min_speakers is None and settings.max_speakers is None:
+        speakers_line = "определяется автоматически (уроки 1-на-1 и группы)"
+    else:
+        speakers_line = f"{settings.min_speakers}–{settings.max_speakers}"
+    log(f"  ожидаемое число говорящих: {speakers_line}")
+    ref_exists = TEACHER_REF_PATH.exists()
+    log(
+        "  эталон голоса преподавателя: задан (роли по голосу)"
+        if ref_exists
+        else "  эталон голоса преподавателя: НЕ задан — роли по числу реплик; сделайте enroll"
+    )
     log("\nВсё готово к запуску." if ok else "\nЕсть незакрытые пункты — смотрите выше.")
     return 0 if ok else 1
 
@@ -187,6 +202,108 @@ def cmd_status(_args) -> int:
     return 0
 
 
+def _collect_speaker_voices() -> list[dict]:
+    """Голосовые отпечатки всех говорящих из уже обработанных записей."""
+    store = Store(STATE_DB)
+    rows = {r["recording_id"]: r for r in store.all_rows()}
+    store.close()
+
+    voices = []
+    for work in sorted(WORK_DIR.glob("*/diarization.json")):
+        rec_id = work.parent.name
+        data = json.loads(work.read_text(encoding="utf-8"))
+        embeddings = diarize_mod.embeddings_from(data)
+        if not embeddings:
+            continue
+        row = rows.get(rec_id)
+        name = row["folder_name"] if row else rec_id
+        # Длительность речи каждого — чтобы показать при подтверждении.
+        durations: dict[str, float] = {}
+        for turn in data.get("turns", []):
+            durations[turn["speaker"]] = durations.get(turn["speaker"], 0.0) + (
+                turn["end"] - turn["start"]
+            )
+        for label, vec in embeddings.items():
+            voices.append(
+                {
+                    "recording_id": rec_id,
+                    "name": name,
+                    "label": label,
+                    "vector": vec,
+                    "talk_sec": durations.get(label, 0.0),
+                }
+            )
+    return voices
+
+
+def cmd_enroll(_args) -> int:
+    """Создаёт эталон голоса преподавателя из уже обработанных записей.
+
+    Преподаватель — единственный голос, повторяющийся на разных уроках, поэтому
+    ищем говорящего, похожего на говорящих из других записей.
+    """
+    voices = _collect_speaker_voices()
+    recordings = {v["recording_id"] for v in voices}
+    if len(recordings) < 2:
+        log(
+            "Для надёжного эталона нужно минимум две обработанные записи с одним и тем же\n"
+            "преподавателем. Сейчас доступно записей: "
+            f"{len(recordings)}. Сначала выполните run на нескольких уроках."
+        )
+        return 2
+
+    # Для каждого голоса считаем, со сколькими ДРУГИМИ записями он перекликается.
+    for v in voices:
+        matches = []
+        for other in voices:
+            if other["recording_id"] == v["recording_id"]:
+                continue
+            sim = speaker_id._cosine(v["vector"], other["vector"])
+            matches.append((sim, other))
+        best_by_recording: dict[str, tuple] = {}
+        for sim, other in matches:
+            rec = other["recording_id"]
+            if rec not in best_by_recording or sim > best_by_recording[rec][0]:
+                best_by_recording[rec] = (sim, other)
+        strong = [m for m in best_by_recording.values() if m[0] >= speaker_id.TEACHER_MATCH_THRESHOLD]
+        v["cross_matches"] = len(strong)
+        v["avg_sim"] = sum(m[0] for m in strong) / len(strong) if strong else 0.0
+
+    teacher_seed = max(voices, key=lambda v: (v["cross_matches"], v["avg_sim"]))
+    if teacher_seed["cross_matches"] == 0:
+        log(
+            "Не нашёл голос, повторяющийся на разных записях. Возможно, преподаватели\n"
+            "разные или записей слишком мало. Эталон не создан."
+        )
+        return 2
+
+    # Собираем эталон из самого голоса-затравки и его совпадений в других записях.
+    members = [teacher_seed]
+    for other in voices:
+        if other["recording_id"] == teacher_seed["recording_id"]:
+            continue
+        if speaker_id._cosine(teacher_seed["vector"], other["vector"]) >= speaker_id.TEACHER_MATCH_THRESHOLD:
+            members.append(other)
+
+    reference = speaker_id.TeacherReference.build(
+        [m["vector"] for m in members],
+        sources=[f"{m['name']} / {m['label']}" for m in members],
+    )
+    reference.save(TEACHER_REF_PATH)
+
+    log("Эталон голоса преподавателя создан из следующих записей:")
+    for m in members:
+        log(f"  {m['name']} — говорящий {m['label']} ({m['talk_sec'] / 60:.0f} мин речи)")
+    log(f"\nСохранён в {TEACHER_REF_PATH}")
+    log(
+        "\nПРОВЕРЬТЕ УШАМИ: откройте transcript.txt любой из этих записей и послушайте\n"
+        "исходное аудио в момент реплики, помеченной как teacher, — убедитесь, что это\n"
+        "действительно преподаватель. Если нет — удалите файл эталона и создайте заново.\n"
+        "После этого повторный run проставит роли по голосу (role_confirmed: true)."
+    )
+    return 0
+
+
 def cmd_retry(_args) -> int:
     store = Store(STATE_DB)
     count = store.reset_failed()
@@ -217,6 +334,11 @@ def main(argv: list[str] | None = None) -> int:
         help="разрешить работу без разделения по говорящим",
     )
     p_run.set_defaults(func=cmd_run)
+
+    p_enroll = sub.add_parser(
+        "enroll", help="создать эталон голоса преподавателя из обработанных записей"
+    )
+    p_enroll.set_defaults(func=cmd_enroll)
 
     p_status = sub.add_parser("status", help="показать состояние очереди")
     p_status.set_defaults(func=cmd_status)

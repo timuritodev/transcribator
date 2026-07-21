@@ -15,9 +15,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import asr as asr_mod
+from . import clean as clean_mod
 from . import diarize as diarize_mod
 from . import merge as merge_mod
-from .config import MIN_DURATION_SEC, OUT_DIR, SCHEMA_VERSION, TOOL_VERSION, WORK_DIR, Settings
+from . import speaker_id
+from .config import (
+    MIN_DURATION_SEC,
+    OUT_DIR,
+    SCHEMA_VERSION,
+    TEACHER_REF_PATH,
+    TOOL_VERSION,
+    WORK_DIR,
+    Settings,
+)
 from .media import extract_audio, probe_duration
 from .state import Store
 
@@ -110,6 +120,21 @@ def process(row, store: Store, settings: Settings, log) -> str:
         log("  [2/4] Распознавание уже готово — пропускаю")
     asr_result = asr_mod.AsrResult.from_dict(json.loads(asr_path.read_text(encoding="utf-8")))
 
+    # Чистим галлюцинации-петли модели (asr.json остаётся сырым, чистим только копию,
+    # что идёт в транскрипт). Считаем, сколько слов выброшено — для метаданных.
+    hallucination_words = 0
+    for seg in asr_result.segments:
+        if seg.words:
+            seg.words, dropped = clean_mod.collapse_repetitions(seg.words)
+            if dropped:
+                seg.text = " ".join(w.text for w in seg.words).strip()
+                hallucination_words += dropped
+        else:
+            seg.text, dropped = clean_mod.clean_text(seg.text)
+            hallucination_words += dropped
+    if hallucination_words:
+        log(f"  вычищено зациклившихся повторов модели: {hallucination_words} слов")
+
     if stop_requested():
         return "paused"
 
@@ -122,27 +147,52 @@ def process(row, store: Store, settings: Settings, log) -> str:
         if settings.diarization_enabled:
             log("  [3/4] Определяю говорящих")
             try:
-                turns = diarize_mod.diarize(
-                    wav, settings.hf_token, settings.min_speakers, settings.max_speakers
+                turns, embeddings = diarize_mod.diarize(
+                    wav,
+                    settings.hf_token,
+                    settings.min_speakers,
+                    settings.max_speakers,
+                    settings.diarization_model,
                 )
-                _write_json(diar_path, diarize_mod.to_dicts(turns))
+                _write_json(
+                    diar_path,
+                    {"turns": diarize_mod.to_dicts(turns), "embeddings": embeddings},
+                )
             except diarize_mod.DiarizationUnavailable as exc:
                 diarization_note = str(exc)
                 log(f"  [3/4] Диаризация недоступна: {exc}")
-                _write_json(diar_path, [])
+                _write_json(diar_path, {"turns": [], "embeddings": {}})
         else:
             diarization_note = "HF_TOKEN не задан — реплики не разделены по говорящим"
             log("  [3/4] Пропускаю диаризацию (нет HF_TOKEN)")
-            _write_json(diar_path, [])
+            _write_json(diar_path, {"turns": [], "embeddings": {}})
         store.update(recording_id, stage="diarized")
     else:
         log("  [3/4] Разметка говорящих уже готова — пропускаю")
-    turns = diarize_mod.from_dicts(json.loads(diar_path.read_text(encoding="utf-8")))
+    diar_data = json.loads(diar_path.read_text(encoding="utf-8"))
+    turns = diarize_mod.from_dicts(diar_data)
+    embeddings = diarize_mod.embeddings_from(diar_data)
+
+    # Роль по голосу: сравниваем каждого участника с эталоном преподавателя.
+    role_map: dict[str, str] = {}
+    role_source = "talk_time"
+    role_note = None
+    reference = speaker_id.TeacherReference.load(TEACHER_REF_PATH)
+    if reference and embeddings:
+        verdict = speaker_id.assign_roles(embeddings, reference)
+        if verdict["confident"]:
+            role_map = verdict["roles"]
+            role_source = "voice"
+        else:
+            role_note = verdict["reason"]
+            log(f"  роль по голосу не определена ({verdict['reason']}) — нужна ручная проверка")
+    elif not reference:
+        role_note = "эталон голоса преподавателя не задан (команда enroll) — роль по числу реплик"
 
     # --- Стадия 4: сборка транскрипта ---
     log("  [4/4] Собираю транскрипт")
     segments = merge_mod.build_segments(asr_result, turns)
-    speakers = merge_mod.speaker_stats(segments)
+    speakers = merge_mod.speaker_stats(segments, role_map)
 
     transcript = {
         "schema_version": SCHEMA_VERSION,
@@ -162,8 +212,12 @@ def process(row, store: Store, settings: Settings, log) -> str:
             "asr_backend": asr_result.backend,
             "asr_model": asr_result.model,
             "detected_language": asr_result.language,
-            "diarization_model": diarize_mod.MODEL_ID if turns else None,
+            "diarization_model": settings.diarization_model if turns else None,
             "diarization_note": diarization_note,
+            "role_source": role_source,  # voice | talk_time
+            "role_note": role_note,
+            "hallucination_words_removed": hallucination_words,
+            "needs_manual_review": role_source != "voice",
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         },
         "speakers": speakers,

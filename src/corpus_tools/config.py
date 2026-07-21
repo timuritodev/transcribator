@@ -20,6 +20,7 @@ DATA_DIR = Path(os.environ.get("AITUTOR_DATA_DIR") or PROJECT_ROOT / "data")
 WORK_DIR = DATA_DIR / "work"
 OUT_DIR = DATA_DIR / "out"
 STATE_DB = DATA_DIR / "state.db"
+TEACHER_REF_PATH = DATA_DIR / "teacher_reference.json"
 
 AUDIO_EXTENSIONS = {".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg", ".opus", ".wma", ".m4b"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".flv"}
@@ -34,6 +35,7 @@ class Settings:
     hf_token: str | None
     asr_backend: str
     asr_model: str
+    diarization_model: str
     min_speakers: int | None
     max_speakers: int | None
 
@@ -49,11 +51,14 @@ def _int_or_none(raw: str | None) -> int | None:
 
 def load_settings() -> Settings:
     load_dotenv(PROJECT_ROOT / ".env")
+    from .diarize import MODEL_ID as DEFAULT_DIARIZATION_MODEL
+
     token = (os.getenv("HF_TOKEN") or "").strip()
     return Settings(
         hf_token=token or None,
         asr_backend=(os.getenv("ASR_BACKEND") or "faster-whisper").strip(),
         asr_model=(os.getenv("ASR_MODEL") or "large-v3").strip(),
+        diarization_model=(os.getenv("DIARIZATION_MODEL") or DEFAULT_DIARIZATION_MODEL).strip(),
         min_speakers=_int_or_none(os.getenv("MIN_SPEAKERS")),
         max_speakers=_int_or_none(os.getenv("MAX_SPEAKERS")),
     )

@@ -10,7 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
-MODEL_ID = "pyannote/speaker-diarization-3.1"
+# community-1 надёжнее разделяет двух говорящих на длинных записях: на часовых
+# уроках прежняя 3.1 схлопывала оба голоса в один. Переопределяется через .env.
+MODEL_ID = "pyannote/speaker-diarization-community-1"
 
 
 @dataclass
@@ -29,6 +31,7 @@ def diarize(
     hf_token: str,
     min_speakers: int | None = None,
     max_speakers: int | None = None,
+    model_id: str = MODEL_ID,
 ) -> list[SpeakerTurn]:
     try:
         import torch
@@ -39,21 +42,20 @@ def diarize(
     try:
         # В pyannote 4 параметр переименовали с use_auth_token на token.
         try:
-            pipeline = Pipeline.from_pretrained(MODEL_ID, token=hf_token)
+            pipeline = Pipeline.from_pretrained(model_id, token=hf_token)
         except TypeError:
-            pipeline = Pipeline.from_pretrained(MODEL_ID, use_auth_token=hf_token)
+            pipeline = Pipeline.from_pretrained(model_id, use_auth_token=hf_token)
     except Exception as exc:
         raise DiarizationUnavailable(
-            f"Не удалось загрузить модель {MODEL_ID}: {exc}\n"
-            "Проверьте, что токен HF_TOKEN верный и что на страницах\n"
-            "  https://hf.co/pyannote/speaker-diarization-3.1\n"
-            "  https://hf.co/pyannote/segmentation-3.0\n"
+            f"Не удалось загрузить модель {model_id}: {exc}\n"
+            f"Проверьте, что токен HF_TOKEN верный и что на странице\n"
+            f"  https://hf.co/{model_id}\n"
             "нажата кнопка принятия условий."
         ) from exc
 
     if pipeline is None:
         raise DiarizationUnavailable(
-            f"Модель {MODEL_ID} недоступна для этого токена — вероятно, не приняты условия использования."
+            f"Модель {model_id} недоступна для этого токена — вероятно, не приняты условия использования."
         )
 
     # На Apple Silicon диаризация идёт на GPU. MPS иногда падает на отдельных
@@ -83,15 +85,40 @@ def diarize(
     if annotation is None:
         annotation = getattr(result, "speaker_diarization", result)
 
-    return [
+    turns = [
         SpeakerTurn(start=float(segment.start), end=float(segment.end), speaker=str(label))
         for segment, _, label in annotation.itertracks(yield_label=True)
     ]
+
+    # Голосовой отпечаток каждого говорящего (256 чисел) — по нему потом
+    # определяется, кто из участников преподаватель. Считается бесплатно как
+    # побочный продукт диаризации.
+    embeddings = _extract_embeddings(result, annotation)
+    return turns, embeddings
+
+
+def _extract_embeddings(result, annotation) -> dict[str, list[float]]:
+    raw = getattr(result, "speaker_embeddings", None)
+    if raw is None:
+        return {}
+    labels = list(annotation.labels())
+    out: dict[str, list[float]] = {}
+    for idx, label in enumerate(labels):
+        if idx < len(raw):
+            vec = raw[idx]
+            out[str(label)] = [float(x) for x in (vec.tolist() if hasattr(vec, "tolist") else vec)]
+    return out
 
 
 def to_dicts(turns: list[SpeakerTurn]) -> list[dict]:
     return [asdict(t) for t in turns]
 
 
-def from_dicts(data: list[dict]) -> list[SpeakerTurn]:
-    return [SpeakerTurn(**d) for d in data]
+def from_dicts(data) -> list[SpeakerTurn]:
+    # Совместимость: старый формат — голый список ходов, новый — {turns, embeddings}.
+    rows = data["turns"] if isinstance(data, dict) else data
+    return [SpeakerTurn(**d) for d in rows]
+
+
+def embeddings_from(data) -> dict[str, list[float]]:
+    return data.get("embeddings", {}) if isinstance(data, dict) else {}

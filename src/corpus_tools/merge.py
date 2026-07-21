@@ -151,13 +151,15 @@ def _merge_adjacent(segments: list[Segment]) -> list[Segment]:
     return merged
 
 
-def speaker_stats(segments: list[Segment]) -> list[dict]:
-    """Сводка по говорящим с предположением о роли.
+def speaker_stats(segments: list[Segment], role_map: dict[str, str] | None = None) -> list[dict]:
+    """Сводка по говорящим с ролью каждого.
 
-    Роль ставится эвристикой (в уроке один на один преподаватель обычно говорит
-    больше) и помечается как неподтверждённая: перед обучением её нужно проверить
-    глазами, иначе есть риск учить бота на репликах ученика.
+    Если передана карта ролей по голосу (`role_map`), роль берётся из неё и
+    считается подтверждённой. Иначе используется запасная эвристика «в уроке один
+    на один преподаватель обычно говорит больше», и роль помечается неподтверждённой —
+    перед обучением её нужно проверить, иначе есть риск учить бота на репликах ученика.
     """
+    role_map = role_map or {}
     totals: dict[str, dict] = {}
     for seg in segments:
         entry = totals.setdefault(seg.speaker_key, {"talk_time_sec": 0.0, "segments": 0, "chars": 0})
@@ -170,15 +172,17 @@ def speaker_stats(segments: list[Segment]) -> list[dict]:
     real_speakers = sum(1 for key in totals if key != UNKNOWN_SPEAKER)
     result = []
     for position, (speaker_key, data) in enumerate(ranked):
-        if real_speakers == 2 and speaker_key != UNKNOWN_SPEAKER:
-            role_guess = "teacher" if position == 0 else "student"
+        if speaker_key in role_map:
+            role, confirmed = role_map[speaker_key], True
+        elif real_speakers == 2 and speaker_key != UNKNOWN_SPEAKER:
+            role, confirmed = ("teacher" if position == 0 else "student"), False
         else:
-            role_guess = "unknown"
+            role, confirmed = "unknown", False
         result.append(
             {
                 "speaker_key": speaker_key,
-                "role_guess": role_guess,
-                "role_confirmed": False,
+                "role_guess": role,
+                "role_confirmed": confirmed,
                 "talk_time_sec": round(data["talk_time_sec"], 1),
                 "segments": data["segments"],
                 "chars": data["chars"],
